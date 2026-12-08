@@ -92,6 +92,19 @@ class TestVoiceService:
         assert res["language"] == "hi"
         assert res["provider"] == "whisper"
 
+    async def test_auto_detection_labels_english_speech_as_english(self):
+        """Regression: English speech in auto mode was labelled Hindi, switching the chat to Hindi."""
+        mock_openai = AsyncMock()
+        mock_transcription = MagicMock()
+        mock_transcription.text = "Hi, I was fired from my job."
+        mock_openai.audio.transcriptions.create.return_value = mock_transcription
+
+        service = VoiceService(openai_client=mock_openai)
+        res = await service.transcribe_audio(b"RIFF....WAVE", filename="voice.webm", language="auto")
+        assert res["language"] == "en"
+        assert res["language_name"] == "English"
+        assert res["provider"] == "whisper"
+
     async def test_transcribe_audio_telugu_whisper_fallback_omits_unsupported_language(self):
         mock_openai = AsyncMock()
         mock_transcription = MagicMock()
