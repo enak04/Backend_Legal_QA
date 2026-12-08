@@ -136,47 +136,88 @@ class VoiceService:
         language: str | None = None,
         prompt_language: str | None = None,
     ) -> str:
-        """Transcribe audio via OpenAI Whisper (whisper-1).
+        """Transcribe audio via OpenAI speech-to-text.
+
+        Tries the models in ``settings.openai_transcribe_models`` in order (default:
+        gpt-transcribe -> gpt-4o-transcribe -> whisper-1). The newer models are far more
+        accurate for Telugu and other Indic languages than whisper-1 (which is also
+        deprecated by OpenAI). If a model is unavailable or errors, the next is tried,
+        so behaviour never gets worse than the original whisper-1 path.
 
         prompt_language: optional expected language; adds a native-script priming prompt
-        so Whisper does not drift into another script (e.g. Telugu -> Bengali).
+        so the model does not drift into another script (e.g. Telugu -> Bengali).
         """
         if not self._openai_client:
             raise RuntimeError("OpenAI client not configured for Whisper ASR.")
 
-        audio_file = io.BytesIO(audio_bytes)
-        audio_file.name = filename or "audio.wav"
-
-        # Check if requested language code is formally supported by Whisper's language parameter
         lang_code = language.lower() if language and language != "auto" else None
-        whisper_lang = lang_code if (lang_code and lang_code in WHISPER_SUPPORTED_LANGUAGES) else None
-
-        kwargs: dict[str, Any] = {
-            "model": "whisper-1",
-            "file": audio_file,
-        }
-        if whisper_lang:
-            kwargs["language"] = whisper_lang
         script_prompt = WHISPER_SCRIPT_PROMPTS.get((prompt_language or lang_code or "").lower())
-        if script_prompt:
-            kwargs["prompt"] = script_prompt
 
+        models = [m.strip() for m in (settings.openai_transcribe_models or "").split(",") if m.strip()]
+        if not models:
+            models = ["whisper-1"]
+
+        last_exc: Exception | None = None
+        for model in models:
+            try:
+                text = await self._transcribe_with_model(model, audio_bytes, filename, lang_code, script_prompt)
+                if text:
+                    return text
+            except Exception as exc:
+                logger.warning("OpenAI transcription with '%s' failed (%s); trying next model.", model, exc)
+                last_exc = exc
+        if last_exc:
+            raise last_exc
+        return ""
+
+    async def _transcribe_with_model(
+        self,
+        model: str,
+        audio_bytes: bytes,
+        filename: str,
+        lang_code: str | None,
+        script_prompt: str | None,
+    ) -> str:
+        """Run one OpenAI transcription call, retrying without the language hint if it is rejected."""
+
+        def _build_kwargs(with_language: bool) -> dict[str, Any]:
+            audio_file = io.BytesIO(audio_bytes)
+            audio_file.name = filename or "audio.wav"
+            kwargs: dict[str, Any] = {"model": model, "file": audio_file}
+            if script_prompt:
+                kwargs["prompt"] = script_prompt
+            if with_language and lang_code:
+                if model == "whisper-1":
+                    # whisper-1 rejects some codes (e.g. Telugu 'te', Odia 'or') with a 400
+                    if lang_code in WHISPER_SUPPORTED_LANGUAGES:
+                        kwargs["language"] = lang_code
+                elif model.startswith("gpt-transcribe"):
+                    # gpt-transcribe takes a list of language hints ("languages")
+                    kwargs["extra_body"] = {"languages": [lang_code]}
+                else:
+                    kwargs["language"] = lang_code
+            return kwargs
+
+        kwargs = _build_kwargs(with_language=True)
+        has_language_hint = "language" in kwargs or "extra_body" in kwargs
         try:
             transcription = await self._openai_client.audio.transcriptions.create(**kwargs)
-            return transcription.text.strip()
         except Exception as exc:
-            # If OpenAI rejected the language code with 400 unsupported_language, retry with auto-detection
-            if "language" in str(exc).lower() and "language" in kwargs:
+            # If the language hint was rejected (unsupported_language), retry with auto-detection
+            if has_language_hint and "language" in str(exc).lower():
                 logger.warning(
-                    "Whisper rejected language parameter '%s' (%s); retrying with auto-detection.",
-                    whisper_lang,
+                    "%s rejected language hint '%s' (%s); retrying with auto-detection.",
+                    model,
+                    lang_code,
                     exc,
                 )
-                audio_file.seek(0)
-                kwargs.pop("language", None)
-                transcription = await self._openai_client.audio.transcriptions.create(**kwargs)
-                return transcription.text.strip()
-            raise
+                transcription = await self._openai_client.audio.transcriptions.create(
+                    **_build_kwargs(with_language=False)
+                )
+            else:
+                raise
+        text = getattr(transcription, "text", transcription)
+        return str(text or "").strip()
 
     async def transcribe_audio(
         self,

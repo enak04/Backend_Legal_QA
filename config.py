@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     # ── OpenAI API ────────────────────────────────────────────
     openai_api_key: str | None = None
     openai_model: str = "gpt-4o-mini"
+    # Speech-to-text models tried in order (first one that works wins).
+    openai_transcribe_models: str = "gpt-transcribe,gpt-4o-transcribe,whisper-1"
 
     # ── Admin Panel & Auth ────────────────────────────────────
     admin_username: str = "admin"

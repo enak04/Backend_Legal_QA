@@ -172,3 +172,68 @@ class TestTeluguDoesNotFlipToBengali:
         assert response.status_code == 200
         assert response.json()["language"] == "te"
         assert mock_transcribe.call_args.kwargs["hint_language"] == "te"
+
+
+@pytest.mark.asyncio
+class TestTeluguLoopAndTranscriptionModels:
+    async def test_llm_does_not_reask_problem_and_location_in_telugu(self):
+        service = OpenAIIntakeService(api_key="sk-test-key")
+        state = ConversationRecord(mode=Mode.ACTIONABLE, language="te")
+        state.facts["language"] = "te"
+
+        ask = "మీ సమస్య ఏమిటి? మీరు ఎక్కడ ఉంటున్నారు?"
+        add_user_message(state, "నమస్కారం")
+        add_assistant_message(state, ask, original_content=ask)
+        add_user_message(state, "మా యజమాని నాకు రెండు నెలల జీతం ఇవ్వలేదు, నేను హైదరాబాద్ లో ఉంటాను")
+
+        payload = {
+            "case": {"domain": "general", "summary": ""},
+            "jurisdiction": {"country": "India", "state": None, "city": None},
+            "is_ready_for_qa": False,
+            "followup_question": "అయ్యో, మీకు ఏం జరిగింది? మీ ఊరు ఏది?",
+            "direct_legal_answer": None,
+        }
+        with patch.object(
+            service._client.chat.completions, "create", new_callable=AsyncMock,
+            return_value=_mock_chat_response(payload),
+        ):
+            res = await service.analyze_turn(state, state.messages[-1].content)
+
+        assert res.followup_question != payload["followup_question"]
+
+    async def test_gpt_transcribe_is_tried_first_with_language_hint(self):
+        mock_openai = AsyncMock()
+        transcription = MagicMock()
+        transcription.text = "నా యజమాని నన్ను తొలగించారు"
+        mock_openai.audio.transcriptions.create.return_value = transcription
+        service = VoiceService(openai_client=mock_openai)
+
+        with patch.object(service, "transcribe_with_iitm", side_effect=Exception("IITM 404")):
+            res = await service.transcribe_audio(b"RIFF", language="te")
+
+        assert res["text"] == "నా యజమాని నన్ను తొలగించారు"
+        kwargs = mock_openai.audio.transcriptions.create.call_args.kwargs
+        assert kwargs["model"] == "gpt-transcribe"
+        assert kwargs["extra_body"] == {"languages": ["te"]}
+        assert "language" not in kwargs
+
+    async def test_falls_back_to_whisper_when_new_models_unavailable(self):
+        transcription = MagicMock()
+        transcription.text = "నా యజమాని నన్ను తొలగించారు"
+
+        async def fake_create(**kwargs):
+            if kwargs["model"] != "whisper-1":
+                raise Exception("model_not_found")
+            return transcription
+
+        mock_openai = AsyncMock()
+        mock_openai.audio.transcriptions.create.side_effect = fake_create
+        service = VoiceService(openai_client=mock_openai)
+
+        with patch.object(service, "transcribe_with_iitm", side_effect=Exception("IITM 404")):
+            res = await service.transcribe_audio(b"RIFF", language="te")
+
+        assert res["text"] == "నా యజమాని నన్ను తొలగించారు"
+        assert res["language"] == "te"
+        models_tried = [c.kwargs["model"] for c in mock_openai.audio.transcriptions.create.call_args_list]
+        assert models_tried == ["gpt-transcribe", "gpt-4o-transcribe", "whisper-1"]

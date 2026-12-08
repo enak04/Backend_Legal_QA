@@ -500,7 +500,16 @@ Respond ONLY with a valid compact JSON object matching this structure:
     _QUESTION_FACT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "jurisdiction": (
             "which state", "state or city", "which city", "located in", "stationed",
-            "राज्य", "शहर", "రాష్ట్ర", "నగర", "மாநில", "நகர", "ರಾಜ್ಯ", "ನಗರ",
+            "where do you live", "where are you based",
+            "राज्य", "शहर", "कहाँ", "कहां", "రాష్ట్ర", "నగర", "ఎక్కడ", "ఊరు",
+            "மாநில", "நகர", "எங்கே", "ರಾಜ್ಯ", "ನಗರ", "ಎಲ್ಲಿ",
+        ),
+        "core_issue": (
+            "what happened", "what is your problem", "what is the problem", "describe your problem",
+            "tell me about your problem", "what issue are you facing",
+            "समस्या क्या", "क्या हुआ", "क्या परेशानी", "क्या दिक्कत",
+            "సమస్య ఏమిటి", "సమస్య ఏంటి", "ఏం జరిగింది", "ఏమి జరిగింది", "ఏమైంది",
+            "என்ன பிரச்சனை", "என்ன நடந்தது", "ಏನು ಸಮಸ್ಯೆ", "ಏನಾಯಿತು",
         ),
         "employment_type": (
             "private company", "government/psu", "government department", "or psu",
@@ -848,6 +857,7 @@ Respond ONLY with a valid compact JSON object matching this structure:
         synthesized_query = parsed.get("synthesized_query")
 
         # Mode & Turn Safety Enforcement
+        is_duplicate = False
         if state.mode in (Mode.READABLE, Mode.INFORMATIVE):
             is_ready = True
         elif state.mode == Mode.ACTIONABLE:
@@ -908,6 +918,12 @@ Respond ONLY with a valid compact JSON object matching this structure:
             is_duplicate = False
             if followup:
                 is_duplicate = self._is_question_duplicate(followup, previous_questions_lower)
+                # Regional-language chats: if the model re-asks only things it has already
+                # asked (e.g. "what is your problem?", "where do you live?"), do not repeat it.
+                if not is_duplicate and (state.language or "en") != "en":
+                    followup_keys = self._infer_question_fact_keys(followup)
+                    if followup_keys and followup_keys <= asked_fact_keys:
+                        is_duplicate = True
 
             # Build unasked list: high priority facts for this domain that have not yet been queried or resolved
             unasked: list[MissingFact] = [
@@ -1020,7 +1036,7 @@ Respond ONLY with a valid compact JSON object matching this structure:
                 "were you given", "why were you forced"
             ])
         )
-        if is_new_issue and is_reply_a_question:
+        if is_new_issue and is_reply_a_question and not is_duplicate:
             is_ready = False
             followup = candidate_followup or raw_answer
             direct_legal_answer = None
