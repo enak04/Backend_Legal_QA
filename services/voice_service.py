@@ -60,6 +60,24 @@ WHISPER_SUPPORTED_LANGUAGES: set[str] = {
 }
 
 
+# Short native-script priming prompts for Whisper. Whisper cannot be forced into some
+# languages (e.g. Telugu, Odia are rejected by the API's `language` parameter), and on
+# auto-detection it frequently writes Telugu speech in Bengali/other scripts. A prompt in
+# the expected script strongly biases Whisper towards transcribing in that script.
+WHISPER_SCRIPT_PROMPTS: dict[str, str] = {
+    "te": "నమస్కారం. నేను నా సమస్య గురించి తెలుగులో మాట్లాడుతున్నాను.",
+    "hi": "नमस्ते। मैं अपनी समस्या के बारे में हिंदी में बात कर रहा हूँ।",
+    "ta": "வணக்கம். நான் என் பிரச்சனையைப் பற்றி தமிழில் பேசுகிறேன்.",
+    "kn": "ನಮಸ್ಕಾರ. ನಾನು ನನ್ನ ಸಮಸ್ಯೆಯ ಬಗ್ಗೆ ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡುತ್ತಿದ್ದೇನೆ.",
+    "ml": "നമസ്കാരം. ഞാൻ എന്റെ പ്രശ്നത്തെക്കുറിച്ച് മലയാളത്തിൽ സംസാരിക്കുന്നു.",
+    "mr": "नमस्कार. मी माझ्या समस्येबद्दल मराठीत बोलत आहे.",
+    "bn": "নমস্কার। আমি আমার সমস্যা নিয়ে বাংলায় কথা বলছি।",
+    "gu": "નમસ્તે. હું મારી સમસ્યા વિશે ગુજરાતીમાં વાત કરું છું.",
+    "pa": "ਸਤ ਸ੍ਰੀ ਅਕਾਲ। ਮੈਂ ਆਪਣੀ ਸਮੱਸਿਆ ਬਾਰੇ ਪੰਜਾਬੀ ਵਿੱਚ ਗੱਲ ਕਰ ਰਿਹਾ ਹਾਂ।",
+    "or": "ନମସ୍କାର। ମୁଁ ମୋ ସମସ୍ୟା ବିଷୟରେ ଓଡ଼ିଆରେ କହୁଛି।",
+}
+
+
 class VoiceService:
     """Manages audio transcription with Indic ASR and Whisper fallback."""
 
@@ -116,8 +134,13 @@ class VoiceService:
         audio_bytes: bytes,
         filename: str = "audio.wav",
         language: str | None = None,
+        prompt_language: str | None = None,
     ) -> str:
-        """Transcribe audio via OpenAI Whisper (whisper-1)."""
+        """Transcribe audio via OpenAI Whisper (whisper-1).
+
+        prompt_language: optional expected language; adds a native-script priming prompt
+        so Whisper does not drift into another script (e.g. Telugu -> Bengali).
+        """
         if not self._openai_client:
             raise RuntimeError("OpenAI client not configured for Whisper ASR.")
 
@@ -134,6 +157,9 @@ class VoiceService:
         }
         if whisper_lang:
             kwargs["language"] = whisper_lang
+        script_prompt = WHISPER_SCRIPT_PROMPTS.get((prompt_language or lang_code or "").lower())
+        if script_prompt:
+            kwargs["prompt"] = script_prompt
 
         try:
             transcription = await self._openai_client.audio.transcriptions.create(**kwargs)
@@ -159,9 +185,13 @@ class VoiceService:
         content_type: str = "audio/wav",
         language: str | None = None,
         preferred_provider: str = "iitm",
+        hint_language: str | None = None,
     ) -> dict[str, Any]:
         """
         Transcribe audio using the best available provider with automatic fallback.
+
+        hint_language: the conversation's current language, used in auto mode only to
+        bias Whisper towards the expected script (it does not force the language).
         
         Returns:
             {
@@ -179,10 +209,12 @@ class VoiceService:
         if is_auto:
             if self._openai_client:
                 try:
+                    hint = normalize_language_code(hint_language, default="en")
                     text = await self.transcribe_with_whisper(
                         audio_bytes,
                         filename=filename,
                         language=None,
+                        prompt_language=hint if is_indic_language(hint) else None,
                     )
                     if text:
                         detected = detect_language(text, default="hi")
@@ -220,6 +252,8 @@ class VoiceService:
                 text = await self.transcribe_with_iitm(audio_bytes, filename=filename, language=target_lang)
                 if text:
                     detected = detect_language(text, default=target_lang)
+                    if is_indic_language(target_lang):
+                        detected = target_lang
                     return {
                         "text": text,
                         "language": detected,
@@ -237,9 +271,14 @@ class VoiceService:
                     audio_bytes,
                     filename=filename,
                     language=target_lang if target_lang != "en" else None,
+                    prompt_language=target_lang,
                 )
                 if text:
                     detected = detect_language(text, default=target_lang)
+                    # The client explicitly chose a regional language: never let a Whisper
+                    # script slip (e.g. Telugu written in Bengali script) switch the language.
+                    if is_indic_language(target_lang):
+                        detected = target_lang
                     return {
                         "text": text,
                         "language": detected,
@@ -256,6 +295,8 @@ class VoiceService:
                 text = await self.transcribe_with_iitm(audio_bytes, filename=filename, language=target_lang)
                 if text:
                     detected = detect_language(text, default=target_lang)
+                    if is_indic_language(target_lang):
+                        detected = target_lang
                     return {
                         "text": text,
                         "language": detected,

@@ -346,6 +346,13 @@ def extract_facts(text: str, last_question_key: str | None = None) -> dict[str, 
         facts["employment_type"] = "government"
     elif re.search(r"\b(private|pvt ltd|pvt|startup|mnc|corporate|it company|tech firm|google|microsoft|amazon|apple|meta|infosys|tcs|wipro|accenture|cognizant|ibm|deloitte|flipkart|swiggy|zomato|uber|ola)\b", text_lower):
         facts["employment_type"] = "private"
+    else:
+        # Regional-language answers (e.g. Hindi / Telugu voice transcriptions).
+        # Plain substring checks: \b is unreliable around Indic vowel signs.
+        if any(w in text_clean for w in ("गैर सरकारी", "गैर-सरकारी", "प्राइवेट", "निजी", "ప్రైవేట్", "ప్రయివేట్", "தனியார்", "ಖಾಸಗಿ")):
+            facts["employment_type"] = "private"
+        elif any(w in text_clean for w in ("सरकारी", "ప్రభుత్వ", "அரசு", "ಸರ್ಕಾರಿ")):
+            facts["employment_type"] = "government"
 
     # 5. Contract / Documentation
     if re.search(r"\b(no contract|verbal only|no clauses|no agreement|oral|don't have|dont have|no written|not have)\b", text_lower):

@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 
 from conversation.manager import ConversationManager, ConversationNotFoundError
+from services.language import is_indic_language, normalize_language_code
 from services.voice_service import voice_service
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,16 @@ async def send_audio_message(
     """
     manager = _manager(request)
 
+    # The conversation's current language is used as a soft hint in auto mode so Whisper
+    # keeps transcribing in the same script (prevents Telugu turns flipping to Bengali).
+    hint_language: str | None = None
+    try:
+        existing = await manager.get_conversation(conversation_id)
+        if existing is not None:
+            hint_language = existing.language
+    except Exception:  # never block the voice turn on the hint lookup
+        logger.warning("Could not load conversation %s for language hint", conversation_id)
+
     # 1. Transcribe the audio
     try:
         content = await file.read()
@@ -88,6 +99,7 @@ async def send_audio_message(
             content_type=file.content_type or "audio/wav",
             language=language,
             preferred_provider=provider,
+            hint_language=hint_language,
         )
     except HTTPException:
         raise
@@ -100,6 +112,11 @@ async def send_audio_message(
 
     transcribed_text = transcription_result["text"]
     detected_lang = transcription_result.get("language")
+
+    # If the client explicitly selected a regional language, keep the conversation in it.
+    explicit_lang = normalize_language_code(language, default="en") if language else "en"
+    if is_indic_language(explicit_lang):
+        detected_lang = explicit_lang
 
     # 2. Process turn with the transcribed text
     try:

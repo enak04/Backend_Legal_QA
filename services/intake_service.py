@@ -354,9 +354,17 @@ class OpenAIIntakeService:
             curr_ucs.known_facts.append({"fact": f"written_contract: {deterministic_facts['written_contract']}", "source": "user_statement"})
 
         missing_facts = self._fallback_engine.evaluate_missing_facts(curr_ucs, user_messages_text=all_user_text)
+
+        # Facts already asked about (in any language) must not be presented to the LLM as
+        # still unresolved, otherwise it re-asks them when the answer was given in Hindi/Telugu.
+        already_asked_keys: set[str] = set(state.facts.get("asked_fact_keys") or [])
+        for prev_q in previous_assistant_questions:
+            if "?" in prev_q and len(prev_q) < 600:
+                already_asked_keys |= self._infer_question_fact_keys(prev_q)
         high_missing = [
             {"fact_key": m.fact_key, "question": m.sample_question, "reason": m.reason}
-            for m in missing_facts if m.legal_importance == "HIGH"
+            for m in missing_facts
+            if m.legal_importance == "HIGH" and self._canonical_fact_key(m.fact_key) not in already_asked_keys
         ]
 
         # Multilingual detection
@@ -399,7 +407,10 @@ class OpenAIIntakeService:
                 "5. Streamlined Intake Efficiency (For Initial Inquiries): Avoid prolonged interrogation. Once Jurisdiction (State/City) and core grievance facts are established, set is_ready_for_qa = true to deliver actionable remedies.\n"
                 f"6. Multilingual Consultation: The client's preferred language is {lang_name} ({active_lang}). "
                 "If this is a regional language, formulate any conversational response (followup_question or direct_legal_answer) "
-                f"naturally in {lang_name}. Always keep structured JSON keys, extracted facts, and synthesized_query strictly in canonical ENGLISH."
+                f"naturally in {lang_name}. Always keep structured JSON keys, extracted facts, and synthesized_query strictly in canonical ENGLISH.\n"
+                "7. Never Repeat a Question: previous_assistant_questions may be written in a regional language and the client's answers may be voice transcriptions "
+                "in any script (Devanagari, Telugu, Urdu, romanized). If the client has already replied to a question in ANY language or wording, treat it as answered, "
+                "extract what you can from that reply, and NEVER ask that same question again."
             ),
         }
 
@@ -483,10 +494,58 @@ Respond ONLY with a valid compact JSON object matching this structure:
         )
         return "\n".join(prompt_parts)
 
+    # Multilingual keyword map used to tag which fact dimension a question asks about.
+    # Questions are often stored in the client's language (Hindi / Telugu / ...), so
+    # English-only keyword checks cannot tell that a question was already asked.
+    _QUESTION_FACT_KEYWORDS: dict[str, tuple[str, ...]] = {
+        "jurisdiction": (
+            "which state", "state or city", "which city", "located in", "stationed",
+            "राज्य", "शहर", "రాష్ట్ర", "నగర", "மாநில", "நகர", "ರಾಜ್ಯ", "ನಗರ",
+        ),
+        "employment_type": (
+            "private company", "government/psu", "government department", "or psu",
+            "निजी", "प्राइवेट", "सरकारी", "ప్రైవేట్", "ప్రభుత్వ", "தனியார்", "ಖಾಸಗಿ",
+        ),
+        "financial_dues": (
+            "unpaid salary", "notice pay", "other dues", "dues owed", "pending salary",
+            "approximate amount", "बकाया", "वेतन", "బకాయి", "జీతం", "நிலுவை", "ಬಾಕಿ",
+        ),
+        "written_contract": (
+            "written employment contract", "offer letter", "appointment letter",
+            "अनुबंध", "ऑफर लेटर", "नियुक्ति पत्र", "ఒప్పందం", "ఆఫర్ లెటర్", "நியமனக் கடிதம்", "ನೇಮಕಾತಿ ಪತ್ರ",
+        ),
+    }
+
+    @classmethod
+    def _infer_question_fact_keys(cls, question: str | None) -> set[str]:
+        """Return canonical fact keys a (possibly non-English) question asks about."""
+        if not question:
+            return set()
+        q = str(question).lower()
+        return {key for key, words in cls._QUESTION_FACT_KEYWORDS.items() if any(w in q for w in words)}
+
+    @staticmethod
+    def _canonical_fact_key(fact_key: str) -> str:
+        """Map module-specific fact keys onto the canonical keys used for asked-tracking."""
+        k = (fact_key or "").lower()
+        if "jurisdiction" in k:
+            return "jurisdiction"
+        if k in ("employment_type", "employer_type"):
+            return "employment_type"
+        if k in ("financial_dues", "amount", "salary"):
+            return "financial_dues"
+        if "contract" in k:
+            return "written_contract"
+        return k
+
     @staticmethod
     def _is_question_duplicate(q_text: str, prev_questions: list[str]) -> bool:
         if not q_text or not prev_questions:
             return False
+        # Treat the Devanagari full stop (danda) like a period so the acknowledgement
+        # preamble of Hindi questions is stripped the same way as in English.
+        q_text = q_text.replace("।", ".")
+        prev_questions = [p.replace("।", ".") for p in prev_questions]
         norm_q = q_text.strip().lower()
         if "*(why this matters:" in norm_q:
             norm_q = norm_q.split("*(why this matters:")[0].strip()
@@ -592,6 +651,19 @@ Respond ONLY with a valid compact JSON object matching this structure:
                 user_messages.append(m_content)
             elif m_role in (MessageRole.ASSISTANT, "assistant"):
                 previous_questions_lower.append(m_content.strip().lower())
+                # Also consider the original (usually English) wording so keyword-based
+                # "already asked" checks work for regional-language conversations.
+                m_original = getattr(m, "original_content", None) if not isinstance(m, dict) else m.get("original_content")
+                if m_original and str(m_original).strip().lower() != m_content.strip().lower():
+                    previous_questions_lower.append(str(m_original).strip().lower())
+
+        # Fact dimensions the assistant has already asked about in this dispute (any language).
+        chosen_fact_key: str | None = None
+        asked_fact_keys: set[str] = set(state.facts.get("asked_fact_keys") or [])
+        for prev_q in previous_questions_lower:
+            # Only short question-style turns count (not long explanatory answers).
+            if "?" in prev_q and len(prev_q) < 600:
+                asked_fact_keys |= self._infer_question_fact_keys(prev_q)
 
         if latest_user_message and (not user_messages or latest_user_message != user_messages[-1]):
             user_messages.append(latest_user_message)
@@ -635,6 +707,8 @@ Respond ONLY with a valid compact JSON object matching this structure:
             # Drop old domain-specific facts
             old_domain_keys = {"employment_type", "written_contract", "dues_period", "salary"}
             extracted_facts = {k: v for k, v in extracted_facts.items() if k not in old_domain_keys}
+            # Questions asked for the previous dispute do not count for the new one
+            asked_fact_keys = set()
             for k, v in deterministic_facts.items():
                 if k not in extracted_facts or not extracted_facts[k]:
                     extracted_facts[k] = v
@@ -839,6 +913,7 @@ Respond ONLY with a valid compact JSON object matching this structure:
             unasked: list[MissingFact] = [
                 m for m in high_priority_missing
                 if not self._is_fact_already_asked(m, previous_questions_lower, user_text=all_user_text)
+                and self._canonical_fact_key(m.fact_key) not in asked_fact_keys
             ]
 
             # PROGRAMMATIC READINESS & ADVOCATE JURISDICTION GATE:
@@ -869,8 +944,15 @@ Respond ONLY with a valid compact JSON object matching this structure:
                 is_ready = False
             elif parsed.get("is_ready_for_qa"):
                 # LLM determined intake is sufficient. Check required domain-specific schema gates:
-                if state.mode == Mode.ACTIONABLE and not has_jurisdiction:
+                # In English, location answers are parsed reliably, so re-asking only happens when the
+                # client genuinely dodged. In regional-language (voice) chats the answer often cannot be
+                # parsed deterministically, so the jurisdiction question is asked at most once.
+                jurisdiction_already_asked = (
+                    "jurisdiction" in asked_fact_keys and (state.language or "en") != "en"
+                )
+                if state.mode == Mode.ACTIONABLE and not has_jurisdiction and not jurisdiction_already_asked:
                     is_ready = False
+                    chosen_fact_key = "jurisdiction"
                     domain_def = domain_registry.get(universal_state.case_domain)
                     followup = domain_def.get_jurisdiction_question() if domain_def else "To identify the correct legal forum and applicable state acts, could you please confirm which State or City you are located in?"
                     synthesized_query = None
@@ -890,9 +972,15 @@ Respond ONLY with a valid compact JSON object matching this structure:
                     is_ready = False
                     top_due = next(m for m in unasked if m.fact_key in ("financial_dues", "amount", "salary"))
                     followup = top_due.sample_question
+                    chosen_fact_key = top_due.fact_key
                     synthesized_query = None
-                elif universal_state.case_domain == "employment" and not has_employment_type:
+                elif (
+                    universal_state.case_domain == "employment"
+                    and not has_employment_type
+                    and "employment_type" not in asked_fact_keys
+                ):
                     is_ready = False
+                    chosen_fact_key = "employment_type"
                     followup = "Were you working for a private company, or was this a government department or PSU?"
                     synthesized_query = None
                 elif (
@@ -903,6 +991,7 @@ Respond ONLY with a valid compact JSON object matching this structure:
                 ):
                     is_ready = False
                     followup = unasked[0].sample_question
+                    chosen_fact_key = unasked[0].fact_key
                     synthesized_query = None
                 else:
                     is_ready = True
@@ -912,6 +1001,7 @@ Respond ONLY with a valid compact JSON object matching this structure:
                 is_ready = False
                 top_missing = unasked[0]
                 followup = top_missing.sample_question
+                chosen_fact_key = top_missing.fact_key
                 synthesized_query = None
             else:
                 is_ready = True
@@ -1020,6 +1110,15 @@ Respond ONLY with a valid compact JSON object matching this structure:
         from services.language import is_indic_language, localize_system_question
         if followup and is_indic_language(active_lang):
             followup = localize_system_question(followup, active_lang)
+
+        # Remember which fact dimensions have now been asked so the same question is
+        # never asked again in this dispute, even if the answer (e.g. in Hindi voice)
+        # could not be parsed deterministically.
+        if followup and not is_ready:
+            asked_fact_keys |= self._infer_question_fact_keys(followup)
+            if chosen_fact_key:
+                asked_fact_keys.add(self._canonical_fact_key(chosen_fact_key))
+        state.facts["asked_fact_keys"] = sorted(asked_fact_keys)
 
         return IntakeAnalysisResult(
             extracted_facts=extracted_facts,
